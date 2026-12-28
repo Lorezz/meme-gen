@@ -111,7 +111,7 @@ export default function BackgroundDrawer({
 
       <div className='divider my-1 text-xs opacity-70'>OR PICK A TEMPLATE</div>
 
-      <label className='input input-sm w-full'>
+      <label className='input input-sm w-full text-base sm:text-sm'>
         <SearchIcon className='opacity-50' />
         <input
           type='search'

@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import BackgroundDrawer, { type MemeResult } from "./components/BackgroundDrawer.tsx";
 import ConfirmDialog, { type DialogAction } from "./components/ConfirmDialog.tsx";
-import ElementPanel from "./components/ElementPanel.tsx";
+import ElementPanel, { MOBILE_SHEET_HEIGHT, type PanelTab } from "./components/ElementPanel.tsx";
 import { DownloadIcon, PlusIcon, TrashIcon, UploadIcon } from "./components/icons.tsx";
 import type { MemeStageHandle } from "./editor/MemeStage.tsx";
 import { STICKERS, svgToDataUrl } from "./editor/stickers.ts";
@@ -25,6 +25,7 @@ const MemeStage = lazy(() => import("./editor/MemeStage.tsx"));
 const MAX_BACKGROUND_SIDE = 1600;
 const DRAWER_ID = "background-drawer";
 const LG_BREAKPOINT = 1024;
+const HEADER_HEIGHT = 56; // min-h-14
 
 type Snapshot = { background: Background | null; elements: MemeElement[] };
 
@@ -38,6 +39,7 @@ function App() {
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [confirm, setConfirm] = useState<"new" | "clear" | null>(null);
   const [saved, setSaved] = useState<Snapshot | null>(null);
+  const [panelTab, setPanelTab] = useState<PanelTab>("text");
 
   const stageRef = useRef<MemeStageHandle>(null);
   const textAreaRef = useRef<HTMLTextAreaElement>(null);
@@ -47,8 +49,13 @@ function App() {
 
   const size = background ?? DEFAULT_SIZE;
   const selected = elements.find((el) => el.id === selectedId) ?? null;
-  // On small screens keep the canvas short enough that the edit panel below stays in view.
-  const availableHeight = viewport.height * (viewport.width >= LG_BREAKPOINT ? 0.75 : 0.55);
+  const isDesktop = viewport.width >= LG_BREAKPOINT;
+  // On mobile the canvas always fits between the header and the edit sheet,
+  // so it never resizes when something gets selected.
+  const availableHeight = isDesktop
+    ? viewport.height * 0.75
+    : Math.max(200, viewport.height - HEADER_HEIGHT - MOBILE_SHEET_HEIGHT - 32);
+  const isPristine = !background && elements.length === 0;
   // Same fit as MemeStage, so the loading placeholder has the stage's size.
   const displayScale = Math.min(containerWidth / size.width, availableHeight / size.height);
   const isDirty =
@@ -117,6 +124,12 @@ function App() {
   function addElement(el: MemeElement) {
     setElements((els) => [...els, el]);
     setSelectedId(el.id);
+    if (el.type === "text") setPanelTab("text");
+    if (!isDesktop) {
+      // Close the keyboard and bring the canvas back above the edit sheet.
+      (document.activeElement as HTMLElement | null)?.blur();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
   }
 
   function updateElement(id: string, patch: ElementPatch) {
@@ -216,6 +229,7 @@ function App() {
 
   function editText(id: string) {
     setSelectedId(id);
+    setPanelTab("text");
     requestAnimationFrame(() => {
       textAreaRef.current?.focus();
       textAreaRef.current?.select();
@@ -312,18 +326,26 @@ function App() {
             <img src='/logo.png' alt='' className='h-7 w-7' />
             <span className='font-[Anton] text-2xl tracking-wider'>MEME GEN</span>
           </div>
-          <button className='btn btn-sm' onClick={requestNewMeme}>
+          {/* On an untouched canvas the call to action is New meme; Download appears once there's something to save. */}
+          <button className={`btn btn-sm ${isPristine ? "btn-primary" : ""}`} onClick={requestNewMeme}>
             <PlusIcon width={16} height={16} />
             New<span className='-ml-1 hidden sm:inline'>&nbsp;meme</span>
           </button>
-          <button className='btn btn-primary btn-sm' aria-label='Download' onClick={download}>
-            <DownloadIcon width={16} height={16} />
-            <span className='hidden sm:inline'>Download</span>
-          </button>
+          {!isPristine && (
+            <button className='btn btn-primary btn-sm' aria-label='Download' onClick={download}>
+              <DownloadIcon width={16} height={16} />
+              <span className='hidden sm:inline'>Download</span>
+            </button>
+          )}
         </header>
 
-        <main className='mx-auto grid w-full max-w-6xl flex-1 content-start gap-4 p-4 lg:grid-cols-[minmax(0,1fr)_20rem] lg:gap-6 lg:p-8'>
-          <section className='flex min-w-0 flex-col gap-2'>
+        <main
+          className={`mx-auto grid w-full max-w-6xl flex-1 content-start gap-4 p-4 lg:grid-cols-[minmax(0,1fr)_20rem] lg:gap-6 lg:p-8 ${
+            selected ? "pb-64" : "" // room to scroll the tools out from under the mobile sheet
+          }`}
+        >
+          {/* Desktop: the canvas stays in view while the sidebar scrolls to the edit panel. */}
+          <section className='flex min-w-0 flex-col gap-2 lg:sticky lg:top-22 lg:self-start'>
             {error && (
               <div role='alert' className='alert alert-error alert-soft'>
                 <span className='flex-1'>{error}</span>
@@ -359,10 +381,7 @@ function App() {
               </Suspense>
             </div>
 
-            <div className='flex items-center justify-between gap-2'>
-              <p className='text-xs opacity-60'>
-                Tap to select · drag to move · handles resize and rotate · double-click a text to edit
-              </p>
+            <div className='flex items-center justify-end gap-2'>
               <button
                 className='btn btn-ghost btn-xs shrink-0'
                 disabled={elements.length === 0}
@@ -379,6 +398,9 @@ function App() {
                 element={selected}
                 maxFontSize={Math.round(size.height / 2)}
                 textAreaRef={textAreaRef}
+                tab={panelTab}
+                onTabChange={setPanelTab}
+                className='lg:order-last'
                 onChange={(patch) => updateElement(selected.id, patch)}
                 onOrder={(direction) => reorderElement(selected.id, direction)}
                 onDuplicate={() => duplicateElement(selected.id)}
@@ -392,7 +414,7 @@ function App() {
                 <h2 className='card-title text-base'>Add text</h2>
                 <div className='join w-full'>
                   <input
-                    className='input join-item flex-1'
+                    className='input join-item flex-1 text-base sm:text-sm'
                     value={draft}
                     type='text'
                     placeholder='Type a caption…'
