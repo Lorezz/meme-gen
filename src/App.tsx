@@ -1,6 +1,8 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import ChooseMeme, { type MemeResult } from "./components/ChooseMeme.tsx";
+import BackgroundDrawer, { type MemeResult } from "./components/BackgroundDrawer.tsx";
+import ConfirmDialog, { type DialogAction } from "./components/ConfirmDialog.tsx";
 import ElementPanel from "./components/ElementPanel.tsx";
+import { DownloadIcon, PlusIcon, TrashIcon, UploadIcon } from "./components/icons.tsx";
 import type { MemeStageHandle } from "./editor/MemeStage.tsx";
 import { STICKERS, svgToDataUrl } from "./editor/stickers.ts";
 import {
@@ -14,13 +16,17 @@ import {
   type TextElement,
 } from "./editor/types.ts";
 import { fitWithin, loadImage, newId, readFileAsDataURL } from "./editor/utils.ts";
-import useElementWidth, { useViewportHeight } from "./hooks/useElementWidth.ts";
+import useElementWidth, { useViewportSize } from "./hooks/useElementWidth.ts";
 
-// Konva lives in its own chunk, so the page and gallery render before it loads.
+// Konva lives in its own chunk, so the page renders before it loads.
 const MemeStage = lazy(() => import("./editor/MemeStage.tsx"));
 
 /** Longest side of the working/export resolution for uploaded photos. */
 const MAX_BACKGROUND_SIDE = 1600;
+const DRAWER_ID = "background-drawer";
+const LG_BREAKPOINT = 1024;
+
+type Snapshot = { background: Background | null; elements: MemeElement[] };
 
 function App() {
   const [background, setBackground] = useState<Background | null>(null);
@@ -29,53 +35,81 @@ function App() {
   const [selectedMeme, setSelectedMeme] = useState<MemeResult>();
   const [draft, setDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(true);
+  const [confirm, setConfirm] = useState<"new" | "clear" | null>(null);
+  const [saved, setSaved] = useState<Snapshot | null>(null);
 
   const stageRef = useRef<MemeStageHandle>(null);
   const textAreaRef = useRef<HTMLTextAreaElement>(null);
+  const blobUrlRef = useRef<string | null>(null);
   const [containerRef, containerWidth] = useElementWidth<HTMLDivElement>();
-  const viewportHeight = useViewportHeight();
+  const viewport = useViewportSize();
 
   const size = background ?? DEFAULT_SIZE;
   const selected = elements.find((el) => el.id === selectedId) ?? null;
-  const availableHeight = viewportHeight * 0.75;
+  // On small screens keep the canvas short enough that the edit panel below stays in view.
+  const availableHeight = viewport.height * (viewport.width >= LG_BREAKPOINT ? 0.75 : 0.55);
   // Same fit as MemeStage, so the loading placeholder has the stage's size.
   const displayScale = Math.min(containerWidth / size.width, availableHeight / size.height);
+  const isDirty =
+    elements.length > 0 &&
+    !(saved && saved.elements === elements && saved.background === background);
 
   // --- background -----------------------------------------------------------
 
-  async function applyBackground(src: string) {
-    try {
-      setError(null);
-      const img = await loadImage(src);
-      const fitted = fitWithin(img.naturalWidth, img.naturalHeight, MAX_BACKGROUND_SIDE);
-      setBackground({ src, ...fitted });
-      setElements([]);
-      setSelectedId(null);
-    } catch (e) {
-      setError((e as Error).message);
+  function replaceBackground(next: Background | null) {
+    if (blobUrlRef.current && blobUrlRef.current !== next?.src) {
+      URL.revokeObjectURL(blobUrlRef.current);
     }
+    blobUrlRef.current = next?.src.startsWith("blob:") ? next.src : null;
+    setBackground(next);
+    setElements([]);
+    setSelectedId(null);
+    setError(null);
   }
 
-  async function handleBackgroundUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = ""; // allow picking the same file again
-    if (!file) return;
+  async function setBackgroundFromSrc(src: string) {
+    const img = await loadImage(src);
+    const fitted = fitWithin(img.naturalWidth, img.naturalHeight, MAX_BACKGROUND_SIDE);
+    replaceBackground({ src, ...fitted });
+  }
+
+  async function pickTemplate(meme: MemeResult) {
+    // Fetched as a blob so the canvas is not tainted and stays exportable.
+    const response = await fetch(meme.url);
+    if (!response.ok) throw new Error(`HTTP error ${response.status}`);
+    const url = URL.createObjectURL(await response.blob());
+    try {
+      await setBackgroundFromSrc(url);
+    } catch (e) {
+      URL.revokeObjectURL(url);
+      throw e;
+    }
+    setSelectedMeme(meme);
+    setDrawerOpen(false);
+  }
+
+  async function uploadBackground(file: File) {
+    await setBackgroundFromSrc(await readFileAsDataURL(file));
     setSelectedMeme(undefined);
-    applyBackground(await readFileAsDataURL(file));
+    setDrawerOpen(false);
   }
 
-  async function chooseMeme(item: MemeResult) {
-    setSelectedMeme(item);
-    try {
-      // Fetched as a blob so the canvas is not tainted and stays exportable.
-      const response = await fetch(item.url);
-      if (!response.ok) throw new Error(`HTTP error ${response.status}`);
-      const blob = await response.blob();
-      if (background?.src.startsWith("blob:")) URL.revokeObjectURL(background.src);
-      applyBackground(URL.createObjectURL(blob));
-    } catch (e) {
-      setError(`Unable to load template: ${(e as Error).message}`);
-    }
+  function startBlank() {
+    replaceBackground(null);
+    setSelectedMeme(undefined);
+    setDrawerOpen(false);
+  }
+
+  function startNewMeme() {
+    replaceBackground(null);
+    setSelectedMeme(undefined);
+    setDrawerOpen(true);
+  }
+
+  function requestNewMeme() {
+    if (isDirty) setConfirm("new");
+    else startNewMeme();
   }
 
   // --- elements -------------------------------------------------------------
@@ -188,29 +222,12 @@ function App() {
     });
   }
 
-  // Delete / Backspace removes the selection, Escape deselects.
-  useEffect(() => {
-    function onKeyDown(e: KeyboardEvent) {
-      const target = e.target as HTMLElement;
-      if (target.closest("input, textarea, select, [contenteditable]")) return;
-      if (!selectedId) return;
-      if (e.key === "Delete" || e.key === "Backspace") {
-        e.preventDefault();
-        deleteElement(selectedId);
-      } else if (e.key === "Escape") {
-        setSelectedId(null);
-      }
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedId]);
-
-  // --- actions --------------------------------------------------------------
-
-  function reset() {
+  function clearElements() {
     setElements([]);
     setSelectedId(null);
   }
+
+  // --- export ---------------------------------------------------------------
 
   function download() {
     const url = stageRef.current?.toDataURL();
@@ -219,124 +236,226 @@ function App() {
     link.download = `meme-${Date.now()}.png`;
     link.href = url;
     link.click();
+    setSaved({ background, elements });
   }
 
+  // --- keyboard & unload ----------------------------------------------------
+
+  // Delete / Backspace removes the selection, Escape deselects or closes the drawer.
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      const target = e.target as HTMLElement;
+      if (target.closest("input, textarea, select, [contenteditable], dialog")) return;
+      if (e.key === "Escape") {
+        if (drawerOpen) setDrawerOpen(false);
+        else setSelectedId(null);
+      } else if ((e.key === "Delete" || e.key === "Backspace") && selectedId && !drawerOpen) {
+        e.preventDefault();
+        deleteElement(selectedId);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedId, drawerOpen]);
+
+  // Warn before leaving the page with an unsaved meme.
+  useEffect(() => {
+    if (!isDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [isDirty]);
+
+  // --- dialogs --------------------------------------------------------------
+
+  const dialogs: Record<"new" | "clear", { title: string; message: string; actions: DialogAction[] }> = {
+    new: {
+      title: "Save your meme?",
+      message: "This meme hasn't been downloaded yet. Save it before starting a new one?",
+      actions: [
+        { label: "Cancel", className: "btn-ghost", onClick: () => undefined },
+        { label: "Discard", className: "btn-error btn-soft", onClick: startNewMeme },
+        {
+          label: "Download & new",
+          className: "btn-primary",
+          onClick: () => {
+            download();
+            startNewMeme();
+          },
+        },
+      ],
+    },
+    clear: {
+      title: "Clear the meme?",
+      message: "All texts and stickers will be removed. The background stays.",
+      actions: [
+        { label: "Cancel", className: "btn-ghost", onClick: () => undefined },
+        { label: "Clear", className: "btn-error", onClick: clearElements },
+      ],
+    },
+  };
+  const dialog = dialogs[confirm ?? "new"];
+
   return (
-    <div className='p-4 md:p-10'>
-      <ChooseMeme handleSelect={chooseMeme} selected={selectedMeme} />
+    <div className='drawer'>
+      <input
+        id={DRAWER_ID}
+        type='checkbox'
+        className='drawer-toggle'
+        checked={drawerOpen}
+        onChange={(e) => setDrawerOpen(e.target.checked)}
+      />
 
-      {error && (
-        <div role='alert' className='alert alert-error mx-auto mt-4 max-w-3xl'>
-          {error}
-        </div>
-      )}
+      <div className='drawer-content flex min-h-screen flex-col'>
+        <header className='navbar sticky top-0 z-30 min-h-14 gap-2 border-b border-base-300 bg-base-100/90 px-4 backdrop-blur'>
+          <div className='flex flex-1 items-center gap-2'>
+            <img src='/logo.png' alt='' className='h-7 w-7' />
+            <span className='font-[Anton] text-2xl tracking-wider'>MEME GEN</span>
+          </div>
+          <button className='btn btn-sm' onClick={requestNewMeme}>
+            <PlusIcon width={16} height={16} />
+            New<span className='-ml-1 hidden sm:inline'>&nbsp;meme</span>
+          </button>
+          <button className='btn btn-primary btn-sm' aria-label='Download' onClick={download}>
+            <DownloadIcon width={16} height={16} />
+            <span className='hidden sm:inline'>Download</span>
+          </button>
+        </header>
 
-      <div className='mx-auto mt-6 flex max-w-6xl flex-col items-start gap-6 lg:flex-row'>
-        <div ref={containerRef} className='flex w-full min-w-0 justify-center lg:flex-1'>
-          <Suspense
-            fallback={
-              <div
-                className='skeleton rounded-none'
-                style={{
-                  width: Math.round(size.width * displayScale) || "100%",
-                  height: Math.round(size.height * displayScale) || 300,
-                }}
-              />
-            }
-          >
-            <MemeStage
-              ref={stageRef}
-              background={background}
-              elements={elements}
-              selectedId={selectedId}
-              availableWidth={containerWidth}
-              availableHeight={availableHeight}
-              onSelect={setSelectedId}
-              onChange={updateElement}
-              onEditText={editText}
-            />
-          </Suspense>
-        </div>
+        <main className='mx-auto grid w-full max-w-6xl flex-1 content-start gap-4 p-4 lg:grid-cols-[minmax(0,1fr)_20rem] lg:gap-6 lg:p-8'>
+          <section className='flex min-w-0 flex-col gap-2'>
+            {error && (
+              <div role='alert' className='alert alert-error alert-soft'>
+                <span className='flex-1'>{error}</span>
+                <button className='btn btn-ghost btn-xs' onClick={() => setError(null)}>
+                  Dismiss
+                </button>
+              </div>
+            )}
 
-        <aside className='flex w-full flex-col gap-4 lg:w-80'>
-          <fieldset className='fieldset'>
-            <legend className='fieldset-legend'>Background</legend>
-            <input
-              className='file-input file-input-sm w-full'
-              type='file'
-              accept='image/jpeg,image/png,image/webp'
-              onChange={handleBackgroundUpload}
-            />
-          </fieldset>
+            <div ref={containerRef} className='flex justify-center rounded-box bg-base-200 p-2 sm:p-4'>
+              <Suspense
+                fallback={
+                  <div
+                    className='skeleton rounded-none'
+                    style={{
+                      width: Math.round(size.width * displayScale) || "100%",
+                      height: Math.round(size.height * displayScale) || 300,
+                    }}
+                  />
+                }
+              >
+                <MemeStage
+                  ref={stageRef}
+                  background={background}
+                  elements={elements}
+                  selectedId={selectedId}
+                  availableWidth={containerWidth}
+                  availableHeight={availableHeight}
+                  onSelect={setSelectedId}
+                  onChange={updateElement}
+                  onEditText={editText}
+                />
+              </Suspense>
+            </div>
 
-          <fieldset className='fieldset'>
-            <legend className='fieldset-legend'>Text</legend>
-            <div className='join w-full'>
-              <input
-                className='input input-sm join-item flex-1'
-                value={draft}
-                type='text'
-                placeholder='Type a caption…'
-                onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && addText()}
-              />
-              <button className='btn btn-sm btn-primary join-item uppercase' onClick={addText}>
-                add
+            <div className='flex items-center justify-between gap-2'>
+              <p className='text-xs opacity-60'>
+                Tap to select · drag to move · handles resize and rotate · double-click a text to edit
+              </p>
+              <button
+                className='btn btn-ghost btn-xs shrink-0'
+                disabled={elements.length === 0}
+                onClick={() => setConfirm("clear")}
+              >
+                <TrashIcon width={14} height={14} /> Clear
               </button>
             </div>
-          </fieldset>
+          </section>
 
-          <fieldset className='fieldset'>
-            <legend className='fieldset-legend'>Stickers</legend>
-            <div className='grid grid-cols-6 gap-2'>
-              {STICKERS.map((s) => (
-                <button
-                  key={s.name}
-                  className='btn btn-square btn-sm p-1'
-                  title={s.name}
-                  aria-label={`Add ${s.name}`}
-                  onClick={() => addImage(svgToDataUrl(s.svg))}
-                >
-                  <img src={svgToDataUrl(s.svg)} alt='' className='max-h-full max-w-full' />
-                </button>
-              ))}
+          <aside className='flex flex-col gap-4'>
+            {selected && (
+              <ElementPanel
+                element={selected}
+                maxFontSize={Math.round(size.height / 2)}
+                textAreaRef={textAreaRef}
+                onChange={(patch) => updateElement(selected.id, patch)}
+                onOrder={(direction) => reorderElement(selected.id, direction)}
+                onDuplicate={() => duplicateElement(selected.id)}
+                onDelete={() => deleteElement(selected.id)}
+                onClose={() => setSelectedId(null)}
+              />
+            )}
+
+            <div className='card bg-base-200'>
+              <div className='card-body gap-3 p-4'>
+                <h2 className='card-title text-base'>Add text</h2>
+                <div className='join w-full'>
+                  <input
+                    className='input join-item flex-1'
+                    value={draft}
+                    type='text'
+                    placeholder='Type a caption…'
+                    onChange={(e) => setDraft(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && addText()}
+                  />
+                  <button className='btn btn-primary join-item' onClick={addText}>
+                    <PlusIcon width={16} height={16} /> Add
+                  </button>
+                </div>
+              </div>
             </div>
-            <label className='label text-xs'>Or upload your own (SVG, PNG, WebP)</label>
-            <input
-              className='file-input file-input-sm w-full'
-              type='file'
-              accept='image/svg+xml,image/png,image/webp,image/jpeg'
-              onChange={handleStickerUpload}
-            />
-          </fieldset>
 
-          {selected && (
-            <ElementPanel
-              element={selected}
-              maxFontSize={Math.round(size.height / 2)}
-              textAreaRef={textAreaRef}
-              onChange={(patch) => updateElement(selected.id, patch)}
-              onOrder={(direction) => reorderElement(selected.id, direction)}
-              onDuplicate={() => duplicateElement(selected.id)}
-              onDelete={() => deleteElement(selected.id)}
-            />
-          )}
-
-          <p className='text-xs opacity-60'>
-            Tap or click to select, drag to move, use the handles to resize and
-            rotate. Double-click a text to edit it.
-          </p>
-
-          <div className='flex gap-2'>
-            <button className='btn flex-1 uppercase' onClick={reset}>
-              reset
-            </button>
-            <button className='btn btn-primary flex-1 uppercase' onClick={download}>
-              download
-            </button>
-          </div>
-        </aside>
+            <div className='card bg-base-200'>
+              <div className='card-body gap-3 p-4'>
+                <h2 className='card-title text-base'>Stickers</h2>
+                <div className='grid grid-cols-6 gap-2'>
+                  {STICKERS.map((s) => (
+                    <button
+                      key={s.name}
+                      className='btn aspect-square h-auto w-full bg-base-100 p-1.5'
+                      title={s.name}
+                      aria-label={`Add ${s.name}`}
+                      onClick={() => addImage(svgToDataUrl(s.svg))}
+                    >
+                      <img src={svgToDataUrl(s.svg)} alt='' className='max-h-full max-w-full' />
+                    </button>
+                  ))}
+                </div>
+                <label className='btn btn-outline btn-sm btn-block'>
+                  <UploadIcon width={16} height={16} /> Upload sticker
+                  <input
+                    type='file'
+                    className='hidden'
+                    accept='image/svg+xml,image/png,image/webp,image/jpeg'
+                    onChange={handleStickerUpload}
+                  />
+                </label>
+                <p className='text-xs opacity-60'>SVG, PNG or WebP, ideally with transparency.</p>
+              </div>
+            </div>
+          </aside>
+        </main>
       </div>
+
+      <div className='drawer-side z-40'>
+        <label htmlFor={DRAWER_ID} aria-label='Close' className='drawer-overlay' />
+        <BackgroundDrawer
+          selectedId={selectedMeme?.id}
+          onPickTemplate={pickTemplate}
+          onUpload={uploadBackground}
+          onBlank={startBlank}
+          onClose={() => setDrawerOpen(false)}
+        />
+      </div>
+
+      <ConfirmDialog
+        open={confirm !== null}
+        title={dialog.title}
+        message={dialog.message}
+        actions={dialog.actions}
+        onClose={() => setConfirm(null)}
+      />
     </div>
   );
 }

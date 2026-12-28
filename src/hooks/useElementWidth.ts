@@ -18,14 +18,16 @@ export default function useElementWidth<T extends HTMLElement>() {
   return [ref, width] as const;
 }
 
-export function useViewportHeight() {
-  const [height, setHeight] = useState(() => window.innerHeight);
+const readViewport = () => ({ width: window.innerWidth, height: window.innerHeight });
+
+export function useViewportSize() {
+  const [size, setSize] = useState(readViewport);
 
   useEffect(() => {
-    const update = () => setHeight(window.innerHeight);
+    const update = () => setSize(readViewport());
     window.addEventListener("resize", update);
     return () => window.removeEventListener("resize", update);
   }, []);
 
-  return height;
+  return size;
 }
