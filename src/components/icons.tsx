@@ -58,6 +58,13 @@ export const CopyIcon = (p: IconProps) => (
   </Icon>
 );
 
+export const ShareIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d='M12 3v12M8 7l4-4 4 4' />
+    <path d='M5 12v7a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-7' />
+  </Icon>
+);
+
 export const UndoIcon = (p: IconProps) => (
   <Icon {...p}>
     <path d='M9 14L4 9l5-5' />

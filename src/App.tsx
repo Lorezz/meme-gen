@@ -6,6 +6,7 @@ import {
   DownloadIcon,
   PlusIcon,
   RedoIcon,
+  ShareIcon,
   TrashIcon,
   UndoIcon,
   UploadIcon,
@@ -23,7 +24,14 @@ import {
   type TextElement,
 } from "./editor/types.ts";
 import useElementsHistory from "./editor/useElementsHistory.ts";
-import { fitWithin, loadImage, newId, readFileAsDataURL } from "./editor/utils.ts";
+import {
+  canShareImagesOnMobile,
+  dataUrlToFile,
+  fitWithin,
+  loadImage,
+  newId,
+  readFileAsDataURL,
+} from "./editor/utils.ts";
 import useElementWidth, { useViewportSize } from "./hooks/useElementWidth.ts";
 
 // Konva lives in its own chunk, so the page renders before it loads.
@@ -298,6 +306,22 @@ function App() {
     setSaved({ background, elements });
   }
 
+  async function share() {
+    const url = stageRef.current?.toDataURL();
+    if (!url) return;
+    // Everything before navigator.share stays synchronous: iOS Safari rejects
+    // a share that doesn't start directly from the tap.
+    const file = dataUrlToFile(url, `meme-${Date.now()}.png`);
+    const snapshot: Snapshot = { background, elements };
+    try {
+      await navigator.share({ files: [file], title: "Meme" });
+      setSaved(snapshot);
+    } catch (e) {
+      if ((e as Error).name === "AbortError") return; // closed the share sheet
+      setError(`Couldn't share the meme: ${(e as Error).message}. Try Download instead.`);
+    }
+  }
+
   // --- keyboard & unload ----------------------------------------------------
 
   // Cmd/Ctrl+Z undo, Shift+Cmd/Ctrl+Z or Ctrl+Y redo, Delete / Backspace
@@ -383,10 +407,21 @@ function App() {
             <PlusIcon width={16} height={16} />
             New<span className='-ml-1 hidden sm:inline'>&nbsp;meme</span>
           </button>
+          {/* Where the share sheet exists it's the main way out (Save to Photos, send to apps). */}
           {!isPristine && (
-            <button className='btn btn-primary btn-sm' aria-label='Download' onClick={download}>
+            <button
+              className={`btn btn-sm ${canShareImagesOnMobile ? "" : "btn-primary"}`}
+              aria-label='Download'
+              onClick={download}
+            >
               <DownloadIcon width={16} height={16} />
               <span className='hidden sm:inline'>Download</span>
+            </button>
+          )}
+          {!isPristine && canShareImagesOnMobile && (
+            <button className='btn btn-primary btn-sm' aria-label='Share' onClick={share}>
+              <ShareIcon width={16} height={16} />
+              <span className='hidden sm:inline'>Share</span>
             </button>
           )}
         </header>
