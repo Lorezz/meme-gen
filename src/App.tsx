@@ -1,8 +1,15 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import BackgroundDrawer, { type MemeResult } from "./components/BackgroundDrawer.tsx";
 import ConfirmDialog, { type DialogAction } from "./components/ConfirmDialog.tsx";
 import ElementPanel, { MOBILE_SHEET_HEIGHT, type PanelTab } from "./components/ElementPanel.tsx";
-import { DownloadIcon, PlusIcon, TrashIcon, UploadIcon } from "./components/icons.tsx";
+import {
+  DownloadIcon,
+  PlusIcon,
+  RedoIcon,
+  TrashIcon,
+  UndoIcon,
+  UploadIcon,
+} from "./components/icons.tsx";
 import type { MemeStageHandle } from "./editor/MemeStage.tsx";
 import { STICKERS, svgToDataUrl } from "./editor/stickers.ts";
 import {
@@ -15,6 +22,7 @@ import {
   type OrderDirection,
   type TextElement,
 } from "./editor/types.ts";
+import useElementsHistory from "./editor/useElementsHistory.ts";
 import { fitWithin, loadImage, newId, readFileAsDataURL } from "./editor/utils.ts";
 import useElementWidth, { useViewportSize } from "./hooks/useElementWidth.ts";
 
@@ -26,12 +34,30 @@ const MAX_BACKGROUND_SIDE = 1600;
 const DRAWER_ID = "background-drawer";
 const LG_BREAKPOINT = 1024;
 const HEADER_HEIGHT = 56; // min-h-14
+const CANVAS_TOOLBAR_HEIGHT = 32; // undo/redo/clear row under the canvas, incl. gap
 
 type Snapshot = { background: Background | null; elements: MemeElement[] };
 
+/** Input types where keys don't edit text, so editor shortcuts stay active. */
+const NON_TEXT_INPUTS = new Set(["range", "checkbox", "radio", "color", "button", "file"]);
+
+/** True where Delete/Backspace/Cmd+Z belong to the field, not to the editor. */
+function isTypingTarget(target: HTMLElement) {
+  if (target.closest("textarea, select, [contenteditable], dialog")) return true;
+  return target instanceof HTMLInputElement && !NON_TEXT_INPUTS.has(target.type);
+}
+
 function App() {
   const [background, setBackground] = useState<Background | null>(null);
-  const [elements, setElements] = useState<MemeElement[]>([]);
+  const {
+    elements,
+    setElements,
+    undo,
+    redo,
+    reset: resetElements,
+    canUndo,
+    canRedo,
+  } = useElementsHistory();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedMeme, setSelectedMeme] = useState<MemeResult>();
   const [draft, setDraft] = useState("");
@@ -50,11 +76,14 @@ function App() {
   const size = background ?? DEFAULT_SIZE;
   const selected = elements.find((el) => el.id === selectedId) ?? null;
   const isDesktop = viewport.width >= LG_BREAKPOINT;
-  // On mobile the canvas always fits between the header and the edit sheet,
-  // so it never resizes when something gets selected.
+  // On mobile the canvas and its toolbar always fit between the header and the
+  // edit sheet, so the canvas never resizes when something gets selected.
   const availableHeight = isDesktop
     ? viewport.height * 0.75
-    : Math.max(200, viewport.height - HEADER_HEIGHT - MOBILE_SHEET_HEIGHT - 32);
+    : Math.max(
+        200,
+        viewport.height - HEADER_HEIGHT - MOBILE_SHEET_HEIGHT - CANVAS_TOOLBAR_HEIGHT - 32
+      );
   const isPristine = !background && elements.length === 0;
   // Same fit as MemeStage, so the loading placeholder has the stage's size.
   const displayScale = Math.min(containerWidth / size.width, availableHeight / size.height);
@@ -70,7 +99,7 @@ function App() {
     }
     blobUrlRef.current = next?.src.startsWith("blob:") ? next.src : null;
     setBackground(next);
-    setElements([]);
+    resetElements(); // a new background starts a new meme: no undo across it
     setSelectedId(null);
     setError(null);
   }
@@ -132,10 +161,19 @@ function App() {
     }
   }
 
-  function updateElement(id: string, patch: ElementPatch) {
-    setElements((els) =>
-      els.map((el) => (el.id === id ? ({ ...el, ...patch } as MemeElement) : el))
-    );
+  /**
+   * `continuous` marks edits that arrive in bursts (typing, sliders, color
+   * pickers): they merge into one undo step per element and field.
+   */
+  function updateElement(id: string, patch: ElementPatch, continuous = false) {
+    const key = continuous ? `${id}:${Object.keys(patch).sort().join(",")}` : undefined;
+    setElements((els) => {
+      const target = els.find((el) => el.id === id);
+      const record = target as Record<string, unknown> | undefined;
+      // Skip no-op patches so they don't become empty undo steps.
+      if (!record || Object.entries(patch).every(([k, v]) => record[k] === v)) return els;
+      return els.map((el) => (el === target ? ({ ...el, ...patch } as MemeElement) : el));
+    }, key);
   }
 
   function addText() {
@@ -198,10 +236,16 @@ function App() {
     addImage(await readFileAsDataURL(file));
   }
 
-  function deleteElement(id: string) {
-    setElements((els) => els.filter((el) => el.id !== id));
-    setSelectedId((current) => (current === id ? null : current));
-  }
+  // Stable (only uses stable setters) so the keyboard effect can depend on it.
+  const deleteElement = useCallback(
+    (id: string) => {
+      setElements((els) =>
+        els.some((el) => el.id === id) ? els.filter((el) => el.id !== id) : els
+      );
+      setSelectedId((current) => (current === id ? null : current));
+    },
+    [setElements]
+  );
 
   function duplicateElement(id: string) {
     const original = elements.find((el) => el.id === id);
@@ -222,6 +266,7 @@ function App() {
         forward: Math.min(next.length, index + 1),
         backward: Math.max(0, index - 1),
       }[direction];
+      if (target === index) return els; // already there: no undo step
       next.splice(target, 0, item);
       return next;
     });
@@ -237,7 +282,7 @@ function App() {
   }
 
   function clearElements() {
-    setElements([]);
+    setElements(() => []);
     setSelectedId(null);
   }
 
@@ -255,12 +300,19 @@ function App() {
 
   // --- keyboard & unload ----------------------------------------------------
 
-  // Delete / Backspace removes the selection, Escape deselects or closes the drawer.
+  // Cmd/Ctrl+Z undo, Shift+Cmd/Ctrl+Z or Ctrl+Y redo, Delete / Backspace
+  // removes the selection, Escape deselects or closes the drawer. Inside text
+  // fields the browser's own shortcuts apply.
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      const target = e.target as HTMLElement;
-      if (target.closest("input, textarea, select, [contenteditable], dialog")) return;
-      if (e.key === "Escape") {
+      if (isTypingTarget(e.target as HTMLElement)) return;
+      const key = e.key.toLowerCase();
+      if ((e.metaKey || e.ctrlKey) && (key === "z" || key === "y")) {
+        if (drawerOpen) return;
+        e.preventDefault();
+        if (key === "y" || e.shiftKey) redo();
+        else undo();
+      } else if (e.key === "Escape") {
         if (drawerOpen) setDrawerOpen(false);
         else setSelectedId(null);
       } else if ((e.key === "Delete" || e.key === "Backspace") && selectedId && !drawerOpen) {
@@ -270,7 +322,7 @@ function App() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedId, drawerOpen]);
+  }, [selectedId, drawerOpen, undo, redo, deleteElement]);
 
   // Warn before leaving the page with an unsaved meme.
   useEffect(() => {
@@ -381,7 +433,26 @@ function App() {
               </Suspense>
             </div>
 
-            <div className='flex items-center justify-end gap-2'>
+            {/* h-6 + gap-2 = CANVAS_TOOLBAR_HEIGHT */}
+            <div className='flex h-6 items-center justify-between gap-2'>
+              <div className='flex gap-1'>
+                <button
+                  className='btn btn-ghost btn-xs'
+                  disabled={!canUndo}
+                  title='Undo (Ctrl/Cmd+Z)'
+                  onClick={undo}
+                >
+                  <UndoIcon width={14} height={14} /> Undo
+                </button>
+                <button
+                  className='btn btn-ghost btn-xs'
+                  disabled={!canRedo}
+                  title='Redo (Shift+Ctrl/Cmd+Z)'
+                  onClick={redo}
+                >
+                  <RedoIcon width={14} height={14} /> Redo
+                </button>
+              </div>
               <button
                 className='btn btn-ghost btn-xs shrink-0'
                 disabled={elements.length === 0}
@@ -401,7 +472,7 @@ function App() {
                 tab={panelTab}
                 onTabChange={setPanelTab}
                 className='lg:order-last'
-                onChange={(patch) => updateElement(selected.id, patch)}
+                onChange={(patch) => updateElement(selected.id, patch, true)}
                 onOrder={(direction) => reorderElement(selected.id, direction)}
                 onDuplicate={() => duplicateElement(selected.id)}
                 onDelete={() => deleteElement(selected.id)}

@@ -58,6 +58,20 @@ export const CopyIcon = (p: IconProps) => (
   </Icon>
 );
 
+export const UndoIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d='M9 14L4 9l5-5' />
+    <path d='M4 9h11a5 5 0 0 1 0 10h-3' />
+  </Icon>
+);
+
+export const RedoIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d='M15 14l5-5-5-5' />
+    <path d='M20 9H9a5 5 0 0 0 0 10h3' />
+  </Icon>
+);
+
 export const SearchIcon = (p: IconProps) => (
   <Icon {...p}>
     <circle cx='11' cy='11' r='7' />

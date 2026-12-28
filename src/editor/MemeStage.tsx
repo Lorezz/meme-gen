@@ -112,6 +112,12 @@ export default function MemeStage({
   );
 
   function handlePointerDown(e: Konva.KonvaEventObject<MouseEvent | TouchEvent>) {
+    // The canvas isn't focusable: move focus off any panel field so keyboard
+    // shortcuts reach the editor again (and the mobile keyboard closes).
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active.matches("input, textarea, select")) {
+      active.blur();
+    }
     const target = e.target;
     if (target === target.getStage() || target.hasName("background")) {
       onSelect(null);
