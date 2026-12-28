@@ -1,178 +1,323 @@
-import React, { useEffect } from "react";
-import Canvas from "./components/Canvas.tsx";
+import { useEffect, useRef, useState } from "react";
 import ChooseMeme, { type MemeResult } from "./components/ChooseMeme.tsx";
-import useElementSize, { type ReturnType } from "./hooks/useElementSize.ts";
+import ElementPanel from "./components/ElementPanel.tsx";
+import MemeStage, { type MemeStageHandle } from "./editor/MemeStage.tsx";
+import { STICKERS, svgToDataUrl } from "./editor/stickers.ts";
+import {
+  DEFAULT_FONT,
+  DEFAULT_SIZE,
+  type Background,
+  type ElementPatch,
+  type ImageElement,
+  type MemeElement,
+  type OrderDirection,
+  type TextElement,
+} from "./editor/types.ts";
+import { fitWithin, loadImage, newId, readFileAsDataURL } from "./editor/utils.ts";
+import useElementWidth, { useViewportHeight } from "./hooks/useElementWidth.ts";
+
+/** Longest side of the working/export resolution for uploaded photos. */
+const MAX_BACKGROUND_SIDE = 1600;
 
 function App() {
-  const [uploadedImage, setUploadedImage] =
-    React.useState<HTMLImageElement | null>(null);
-  const [text, setText] = React.useState<string>("");
-  const [newText, setNewText] = React.useState<string>("");
+  const [background, setBackground] = useState<Background | null>(null);
+  const [elements, setElements] = useState<MemeElement[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedMeme, setSelectedMeme] = useState<MemeResult>();
+  const [draft, setDraft] = useState("");
+  const [error, setError] = useState<string | null>(null);
 
-  const [fontSize, setFontsize] = React.useState<number>(30);
-  const [width, setWidth] = React.useState<number>(800);
-  const [height, setHeight] = React.useState<number>(600);
-  const [downloadTrigger, setDownloadTrigger] = React.useState<string>("");
-  const [resetTrigger, setResetTrigger] = React.useState<number>(0);
-  const [selected, setSelected] = React.useState<MemeResult | undefined>(
-    undefined
-  );
-  const [size, ref]: ReturnType = useElementSize();
+  const stageRef = useRef<MemeStageHandle>(null);
+  const textAreaRef = useRef<HTMLTextAreaElement>(null);
+  const [containerRef, containerWidth] = useElementWidth<HTMLDivElement>();
+  const viewportHeight = useViewportHeight();
 
-  function getRatio(imgWidth: number, imgHeight: number) {
-    const ctxWidth = size.width,
-      ctxHeight = size.height;
+  const size = background ?? DEFAULT_SIZE;
+  const selected = elements.find((el) => el.id === selectedId) ?? null;
 
-    const ratioWidth = imgWidth / ctxWidth,
-      ratioHeight = imgHeight / ctxHeight;
+  // --- background -----------------------------------------------------------
 
-    const ratioAspect = ratioHeight < ratioWidth ? ratioWidth : ratioHeight;
-
-    const newWidth = imgWidth / ratioAspect,
-      newHeight = imgHeight / ratioAspect;
-
-    setWidth(newWidth);
-    setHeight(newHeight);
-
-    return [newWidth, newHeight];
-  }
-
-  // Load the image onto the canvas
-  function handleUpload(event: React.ChangeEvent<HTMLInputElement>) {
-    const file = event?.target?.files?.[0];
-    const reader = new FileReader();
-
-    reader.onload = (e) => {
-      const dataUrl = e?.target?.result as string;
-      const img = new Image(size.width, size.height);
-      img.src = dataUrl;
-      img.onload = () => {
-        const [w, h] = getRatio(img.width, img.height);
-        const pic = new Image(w, h);
-        pic.src = dataUrl;
-        setUploadedImage(pic);
-        setResetTrigger((p) => p + 1);
-      };
-    };
-    reader.readAsDataURL(file!);
-    setSelected(undefined);
-  }
-
-  useEffect(() => {
-    setWidth(size.width);
-    setHeight(size.height);
-  }, [size.width, size.height]);
-
-  async function chooseImage(item: MemeResult) {
-    const response = await fetch(item.url);
-    if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`);
+  async function applyBackground(src: string) {
+    try {
+      setError(null);
+      const img = await loadImage(src);
+      const fitted = fitWithin(img.naturalWidth, img.naturalHeight, MAX_BACKGROUND_SIDE);
+      setBackground({ src, ...fitted });
+      setElements([]);
+      setSelectedId(null);
+    } catch (e) {
+      setError((e as Error).message);
     }
-    const imageBlob = await response.blob();
-    const imageObjectURL = URL.createObjectURL(imageBlob);
-    const [w, h] = getRatio(item.width, item.height);
-    const img = new Image(w, h);
-    img.src = imageObjectURL;
-    img.onload = () => {
-      setUploadedImage(img);
+  }
+
+  async function handleBackgroundUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = ""; // allow picking the same file again
+    if (!file) return;
+    setSelectedMeme(undefined);
+    applyBackground(await readFileAsDataURL(file));
+  }
+
+  async function chooseMeme(item: MemeResult) {
+    setSelectedMeme(item);
+    try {
+      // Fetched as a blob so the canvas is not tainted and stays exportable.
+      const response = await fetch(item.url);
+      if (!response.ok) throw new Error(`HTTP error ${response.status}`);
+      const blob = await response.blob();
+      if (background?.src.startsWith("blob:")) URL.revokeObjectURL(background.src);
+      applyBackground(URL.createObjectURL(blob));
+    } catch (e) {
+      setError(`Unable to load template: ${(e as Error).message}`);
+    }
+  }
+
+  // --- elements -------------------------------------------------------------
+
+  function addElement(el: MemeElement) {
+    setElements((els) => [...els, el]);
+    setSelectedId(el.id);
+  }
+
+  function updateElement(id: string, patch: ElementPatch) {
+    setElements((els) =>
+      els.map((el) => (el.id === id ? ({ ...el, ...patch } as MemeElement) : el))
+    );
+  }
+
+  function addText() {
+    const fontSize = Math.round(size.height / 9);
+    const margin = size.height * 0.03;
+    // Classic layout: first caption on top, second at the bottom, then middle.
+    const count = elements.filter((el) => el.type === "text").length;
+    const y =
+      count === 0
+        ? margin
+        : count === 1
+        ? size.height - fontSize * 1.1 - margin
+        : size.height / 2 - fontSize / 2;
+    const text: TextElement = {
+      id: newId(),
+      type: "text",
+      text: draft.trim() || "YOUR TEXT",
+      x: size.width * 0.05,
+      y,
+      width: size.width * 0.9,
+      rotation: 0,
+      fontSize,
+      fontFamily: DEFAULT_FONT,
+      fill: "#ffffff",
+      stroke: "#000000",
+      outline: true,
+      align: "center",
     };
-    setSelected(item);
-    setResetTrigger((p) => p + 1);
+    addElement(text);
+    setDraft("");
   }
 
-  function addNewText() {
-    setNewText(text);
-    setText("");
+  async function addImage(src: string) {
+    try {
+      setError(null);
+      const img = await loadImage(src);
+      const w = img.naturalWidth || 200;
+      const h = img.naturalHeight || 200;
+      const ratio = (size.width * 0.3) / w;
+      const el: ImageElement = {
+        id: newId(),
+        type: "image",
+        src,
+        width: w * ratio,
+        height: h * ratio,
+        x: (size.width - w * ratio) / 2,
+        y: (size.height - h * ratio) / 2,
+        rotation: 0,
+      };
+      addElement(el);
+    } catch (e) {
+      setError((e as Error).message);
+    }
   }
 
-  function downloadMeme() {
-    setDownloadTrigger(`meme-${Date.now()}.png`);
+  async function handleStickerUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    addImage(await readFileAsDataURL(file));
+  }
+
+  function deleteElement(id: string) {
+    setElements((els) => els.filter((el) => el.id !== id));
+    setSelectedId((current) => (current === id ? null : current));
+  }
+
+  function duplicateElement(id: string) {
+    const original = elements.find((el) => el.id === id);
+    if (!original) return;
+    const offset = size.width * 0.03;
+    addElement({ ...original, id: newId(), x: original.x + offset, y: original.y + offset });
+  }
+
+  function reorderElement(id: string, direction: OrderDirection) {
+    setElements((els) => {
+      const index = els.findIndex((el) => el.id === id);
+      if (index < 0) return els;
+      const next = [...els];
+      const [item] = next.splice(index, 1);
+      const target = {
+        front: next.length,
+        back: 0,
+        forward: Math.min(next.length, index + 1),
+        backward: Math.max(0, index - 1),
+      }[direction];
+      next.splice(target, 0, item);
+      return next;
+    });
+  }
+
+  function editText(id: string) {
+    setSelectedId(id);
+    requestAnimationFrame(() => {
+      textAreaRef.current?.focus();
+      textAreaRef.current?.select();
+    });
+  }
+
+  // Delete / Backspace removes the selection, Escape deselects.
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      const target = e.target as HTMLElement;
+      if (target.closest("input, textarea, select, [contenteditable]")) return;
+      if (!selectedId) return;
+      if (e.key === "Delete" || e.key === "Backspace") {
+        e.preventDefault();
+        deleteElement(selectedId);
+      } else if (e.key === "Escape") {
+        setSelectedId(null);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedId]);
+
+  // --- actions --------------------------------------------------------------
+
+  function reset() {
+    setElements([]);
+    setSelectedId(null);
+  }
+
+  function download() {
+    const url = stageRef.current?.toDataURL();
+    if (!url) return;
+    const link = document.createElement("a");
+    link.download = `meme-${Date.now()}.png`;
+    link.href = url;
+    link.click();
   }
 
   return (
-    <div className='p-10'>
-      <div className=''>
-        <ChooseMeme
-          handleSelect={(item) => chooseImage(item)}
-          selected={selected}
-        />
-      </div>
-      <div className='flex gap-4 flex-col  justify-center items-center '>
-        <div className='flex  gap-4  flex-row justify-center items-center'>
-          <label className='label'>Upload image</label>
-          <input
-            className='file-input'
-            type='file'
-            accept='image/jpg,image/png,image/webp'
-            onChange={(e) => handleUpload(e)}
-          />
-        </div>
-        <div className='flex gap-4 flex-row justify-center items-center'>
-          <label className='label'>Font Size</label>
-          <input
-            type='range'
-            min={15}
-            max={100}
-            value={fontSize}
-            className='range'
-            onChange={(e) => setFontsize(parseInt(e.target.value))}
-          />
-          {fontSize}
-        </div>
-        <div className='flex gap-4 flex-row justify-center items-center'>
-          <label className='label'>Text</label>
-          <input
-            className='input'
-            value={text}
-            type='text'
-            onChange={(e) => setText(e.target.value)}
-          />
+    <div className='p-4 md:p-10'>
+      <ChooseMeme handleSelect={chooseMeme} selected={selectedMeme} />
 
-          <button className='btn btn-sm uppercase' onClick={() => addNewText()}>
-            add text
-          </button>
+      {error && (
+        <div role='alert' className='alert alert-error mx-auto mt-4 max-w-3xl'>
+          {error}
         </div>
-      </div>
-      <div className='py-5'>
-        <div className='flex gap-4 justify-center items-center'>
-          <button
-            className='btn  uppercase'
-            onClick={() => setResetTrigger((c) => c + 1)}
-          >
-            reset
-          </button>
-          <button
-            className='btn btn-primary uppercase'
-            onClick={() => downloadMeme()}
-          >
-            download
-          </button>
-        </div>
-      </div>
+      )}
 
-      <div className='  flex w-full items-center justify-center'>
-        <div
-          ref={ref}
-          className='bg-base-100'
-          style={{
-            width: 800,
-            height: 600,
-            maxWidth: "100%",
-            maxHeight: "100%",
-          }}
-        >
-          <center>
-            <Canvas
-              fontSize={fontSize}
-              image={uploadedImage}
-              newText={newText}
-              width={width}
-              height={height}
-              resetTrigger={resetTrigger}
-              downloadTrigger={downloadTrigger}
+      <div className='mx-auto mt-6 flex max-w-6xl flex-col items-start gap-6 lg:flex-row'>
+        <div ref={containerRef} className='flex w-full min-w-0 justify-center lg:flex-1'>
+          <MemeStage
+            ref={stageRef}
+            background={background}
+            elements={elements}
+            selectedId={selectedId}
+            availableWidth={containerWidth}
+            availableHeight={viewportHeight * 0.75}
+            onSelect={setSelectedId}
+            onChange={updateElement}
+            onEditText={editText}
+          />
+        </div>
+
+        <aside className='flex w-full flex-col gap-4 lg:w-80'>
+          <fieldset className='fieldset'>
+            <legend className='fieldset-legend'>Background</legend>
+            <input
+              className='file-input file-input-sm w-full'
+              type='file'
+              accept='image/jpeg,image/png,image/webp'
+              onChange={handleBackgroundUpload}
             />
-          </center>
-        </div>
+          </fieldset>
+
+          <fieldset className='fieldset'>
+            <legend className='fieldset-legend'>Text</legend>
+            <div className='join w-full'>
+              <input
+                className='input input-sm join-item flex-1'
+                value={draft}
+                type='text'
+                placeholder='Type a caption…'
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && addText()}
+              />
+              <button className='btn btn-sm btn-primary join-item uppercase' onClick={addText}>
+                add
+              </button>
+            </div>
+          </fieldset>
+
+          <fieldset className='fieldset'>
+            <legend className='fieldset-legend'>Stickers</legend>
+            <div className='grid grid-cols-6 gap-2'>
+              {STICKERS.map((s) => (
+                <button
+                  key={s.name}
+                  className='btn btn-square btn-sm p-1'
+                  title={s.name}
+                  aria-label={`Add ${s.name}`}
+                  onClick={() => addImage(svgToDataUrl(s.svg))}
+                >
+                  <img src={svgToDataUrl(s.svg)} alt='' className='max-h-full max-w-full' />
+                </button>
+              ))}
+            </div>
+            <label className='label text-xs'>Or upload your own (SVG, PNG, WebP)</label>
+            <input
+              className='file-input file-input-sm w-full'
+              type='file'
+              accept='image/svg+xml,image/png,image/webp,image/jpeg'
+              onChange={handleStickerUpload}
+            />
+          </fieldset>
+
+          {selected && (
+            <ElementPanel
+              element={selected}
+              maxFontSize={Math.round(size.height / 2)}
+              textAreaRef={textAreaRef}
+              onChange={(patch) => updateElement(selected.id, patch)}
+              onOrder={(direction) => reorderElement(selected.id, direction)}
+              onDuplicate={() => duplicateElement(selected.id)}
+              onDelete={() => deleteElement(selected.id)}
+            />
+          )}
+
+          <p className='text-xs opacity-60'>
+            Tap or click to select, drag to move, use the handles to resize and
+            rotate. Double-click a text to edit it.
+          </p>
+
+          <div className='flex gap-2'>
+            <button className='btn flex-1 uppercase' onClick={reset}>
+              reset
+            </button>
+            <button className='btn btn-primary flex-1 uppercase' onClick={download}>
+              download
+            </button>
+          </div>
+        </aside>
       </div>
     </div>
   );
