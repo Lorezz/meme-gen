@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import ChooseMeme, { type MemeResult } from "./components/ChooseMeme.tsx";
 import ElementPanel from "./components/ElementPanel.tsx";
-import MemeStage, { type MemeStageHandle } from "./editor/MemeStage.tsx";
+import type { MemeStageHandle } from "./editor/MemeStage.tsx";
 import { STICKERS, svgToDataUrl } from "./editor/stickers.ts";
 import {
   DEFAULT_FONT,
@@ -15,6 +15,9 @@ import {
 } from "./editor/types.ts";
 import { fitWithin, loadImage, newId, readFileAsDataURL } from "./editor/utils.ts";
 import useElementWidth, { useViewportHeight } from "./hooks/useElementWidth.ts";
+
+// Konva lives in its own chunk, so the page and gallery render before it loads.
+const MemeStage = lazy(() => import("./editor/MemeStage.tsx"));
 
 /** Longest side of the working/export resolution for uploaded photos. */
 const MAX_BACKGROUND_SIDE = 1600;
@@ -34,6 +37,9 @@ function App() {
 
   const size = background ?? DEFAULT_SIZE;
   const selected = elements.find((el) => el.id === selectedId) ?? null;
+  const availableHeight = viewportHeight * 0.75;
+  // Same fit as MemeStage, so the loading placeholder has the stage's size.
+  const displayScale = Math.min(containerWidth / size.width, availableHeight / size.height);
 
   // --- background -----------------------------------------------------------
 
@@ -227,17 +233,29 @@ function App() {
 
       <div className='mx-auto mt-6 flex max-w-6xl flex-col items-start gap-6 lg:flex-row'>
         <div ref={containerRef} className='flex w-full min-w-0 justify-center lg:flex-1'>
-          <MemeStage
-            ref={stageRef}
-            background={background}
-            elements={elements}
-            selectedId={selectedId}
-            availableWidth={containerWidth}
-            availableHeight={viewportHeight * 0.75}
-            onSelect={setSelectedId}
-            onChange={updateElement}
-            onEditText={editText}
-          />
+          <Suspense
+            fallback={
+              <div
+                className='skeleton rounded-none'
+                style={{
+                  width: Math.round(size.width * displayScale) || "100%",
+                  height: Math.round(size.height * displayScale) || 300,
+                }}
+              />
+            }
+          >
+            <MemeStage
+              ref={stageRef}
+              background={background}
+              elements={elements}
+              selectedId={selectedId}
+              availableWidth={containerWidth}
+              availableHeight={availableHeight}
+              onSelect={setSelectedId}
+              onChange={updateElement}
+              onEditText={editText}
+            />
+          </Suspense>
         </div>
 
         <aside className='flex w-full flex-col gap-4 lg:w-80'>
